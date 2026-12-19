@@ -1313,6 +1313,27 @@ describe("a live view's command - the hardware decoder's flags, a refusal its bu
 
   for(const input of [ "rtsp", "buffer" ] as const) {
 
+    for(const hardwareDecoding of [ true, false ]) {
+
+      test("HEVC over " + input + " with " + (hardwareDecoding ? "VideoToolbox" : "software decoding") + " selects the expected low_delay setting", async () => {
+
+        const rig = await arrangeLiveView({ codecSupport: APPLE_SILICON_CODECS, hardwareDecoding, input, transcode: true });
+
+        rig.host.ufp = { ...rig.host.ufp, videoCodec: "h265" };
+        await startLiveView(rig);
+
+        const args = liveViewCall(rig).init.args ?? [];
+
+        assert.equal(args.includes("videotoolbox"), hardwareDecoding);
+        assert.equal(args.includes("low_delay"), (input === "buffer") || !hardwareDecoding);
+
+        await endLiveView(rig);
+      });
+    }
+  }
+
+  for(const input of [ "rtsp", "buffer" ] as const) {
+
     test("a " + ((input === "rtsp") ? "direct-RTSP" : "buffer-backed") + " view with hardware decoding on carries the hardware decoder's flags at their place",
       async () => {
 

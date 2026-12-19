@@ -799,6 +799,11 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       this.log.debug("Live view preload.", { bytes: tsBuffer.length, probesize: this.probesize });
     }
 
+    const decoder = this.ffmpegOptions.videoDecoder((encoding.mode === "transcode") ? encoding.encoderOptions : { inputCodec: this.protectCamera.ufp.videoCodec });
+
+    // Direct RTSP can start between keyframes. With low_delay, VideoToolbox can abort on missing HEVC references before the first keyframe arrives.
+    const useLowDelay = useTsb || (this.protectCamera.ufp.videoCodec !== "h265") || !decoder.includes("videotoolbox");
+
     // -hide_banner                     Suppress printing the startup banner in FFmpeg.
     // -nostats                         Suppress printing progress reports while encoding in FFmpeg.
     // -fflags +discardcorrupt          Discard any corrupt packets and continue rather than exit.
@@ -814,9 +819,9 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       "-nostats",
       "-fflags", "+discardcorrupt",
       "-err_detect", "ignore_err",
-      ...this.ffmpegOptions.videoDecoder((encoding.mode === "transcode") ? encoding.encoderOptions : { inputCodec: this.protectCamera.ufp.videoCodec }),
+      ...decoder,
       "-max_delay", "500000",
-      "-flags", "low_delay",
+      ...(useLowDelay ? [ "-flags", "low_delay" ] : []),
       "-probesize", this.probesize.toString()
     ];
 
