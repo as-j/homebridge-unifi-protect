@@ -15,6 +15,7 @@ import { DELEGATE_LINES, controllerIdentityOf, isCleanTalkbackStop, lightPackage
 import { HARDWARE_TRANSCODE_MARKER, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVE_VIEW_START_DEADLINE_MS,
   PROTECT_PROBESIZE_OVERRIDE_MAX, PROTECT_PROBESIZE_OVERRIDE_PERMANENT_THRESHOLD, PROTECT_PROBESIZE_OVERRIDE_RESET_MS, PROTECT_SEGMENT_RESOLUTION,
   PROTECT_TIMESHIFT_BUFFER_MAXDURATION } from "../settings.ts";
+import { accessSync, constants } from "node:fs";
 import { resolveChannelRequest, resolveTranscodeDecision, resolveVideoEncoding } from "./stream-encode-policy.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
 import type { ChannelProfile } from "./resolution.ts";
@@ -799,10 +800,36 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       this.log.debug("Live view preload.", { bytes: tsBuffer.length, probesize: this.probesize });
     }
 
-    const decoder = this.ffmpegOptions.videoDecoder((encoding.mode === "transcode") ? encoding.encoderOptions : { inputCodec: this.protectCamera.ufp.videoCodec });
+    const pipeline = (encoding.mode === "transcode") ? encoding.encoderOptions : { inputCodec: this.protectCamera.ufp.videoCodec };
+    let liveOptions = this.ffmpegOptions;
+    let decoder = liveOptions.videoDecoder(pipeline);
+    let inputFlags = [ "-flags", "low_delay" ];
 
-    // Direct RTSP can start between keyframes. With low_delay, VideoToolbox can abort on missing HEVC references before the first keyframe arrives.
-    const useLowDelay = useTsb || (this.protectCamera.ufp.videoCodec !== "h265") || !decoder.includes("videotoolbox");
+    // FFmpeg #11630: a direct RTSP join can start between keyframes. VideoToolbox may abort on missing HEVC references with low_delay.
+    // Two frame threads allow recovery while limiting buffering. Keep the primary options shared by recording and other sessions intact.
+    if(!useTsb && (this.protectCamera.ufp.videoCodec === "h265") && decoder.includes("videotoolbox") &&
+      (this.platform.codecSupport.ffmpegVersion === "7.1.1")) {
+
+      const alternate = this.platform.hevcLiveCodecs;
+
+      inputFlags = [ "-threads", "2" ];
+
+      if(alternate) {
+
+        try {
+
+          accessSync(alternate.ffmpegExec, constants.X_OK);
+          const candidate = new FfmpegOptions({ ...this.ffmpegOptions.config, codecSupport: alternate });
+
+          decoder = candidate.videoDecoder(pipeline);
+          liveOptions = candidate;
+          inputFlags = [ "-flags", "low_delay" ];
+        } catch {
+
+          this.log.warn("HEVC live view processor unavailable. Using two decoder threads with the primary FFmpeg.");
+        }
+      }
+    }
 
     // -hide_banner                     Suppress printing the startup banner in FFmpeg.
     // -nostats                         Suppress printing progress reports while encoding in FFmpeg.
@@ -821,7 +848,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       "-err_detect", "ignore_err",
       ...decoder,
       "-max_delay", "500000",
-      ...(useLowDelay ? [ "-flags", "low_delay" ] : []),
+      ...inputFlags,
       "-probesize", this.probesize.toString()
     ];
 
@@ -898,7 +925,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     if(encoding.mode === "transcode") {
 
       // Configure our video parameters for transcoding.
-      ffmpegArgs.push(...this.ffmpegOptions.streamEncoder(encoding.encoderOptions));
+      ffmpegArgs.push(...liveOptions.streamEncoder(encoding.encoderOptions));
     } else {
 
       // Configure our video parameters for just copying the input stream from Protect - it tends to be quite solid in most cases:
@@ -938,7 +965,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       // Configure our audio parameters.
       ffmpegArgs.push(
 
-        ...this.ffmpegOptions.audioEncoder(),
+        ...liveOptions.audioEncoder(),
         "-flags:a", "+global_header",
         "-profile:a", "38",
         "-ar", request.audio.sample_rate.toString() + "k",
@@ -1021,7 +1048,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     // a false force-stop on every two-way live view. The production factory's process spawns the child synchronously on construction. A failed FFmpeg is answered by
     // liveViewOnFailed, which suppresses a known livestream API hiccup on a buffer-backed view and self-tunes the probe size. No onTimeout is handed, so a watchdog
     // timeout keeps HBPU's warning.
-    const ffmpegStream = this.platform.streamingProcessFactory.create(this.ffmpegOptions, {
+    const ffmpegStream = this.platform.streamingProcessFactory.create(liveOptions, {
 
       args: ffmpegArgs,
       onFailed: liveViewOnFailed({ log: this.log, onProbesizeError: (): void => this.adjustProbeSize(), suppressLivestreamApiErrors: useTsb }),

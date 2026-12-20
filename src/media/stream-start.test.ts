@@ -92,8 +92,13 @@ const AAC_CODECS = FfmpegCodecs.fromState({ codecs: { aac: { decoders: new Set<s
 
 // A codec support for an Apple Silicon host whose FFmpeg carries VideoToolbox among its hardware accelerators, so a camera with hardware decoding on decodes its
 // H.264 on the host's hardware decoder.
-const APPLE_SILICON_CODECS = FfmpegCodecs.fromState({ codecs: {}, cpuGeneration: 0, ffmpegExec: "ffmpeg", ffmpegVersion: "8.0",
-  ffmpegVersionParts: parseFfmpegVersionParts("8.0"), gpuMem: 0, hostSystem: "macOS.Apple", hwAccels: new Set(["videotoolbox"]), verbose: false });
+function appleCodecs(ffmpegVersion: string, ffmpegExec: string): FfmpegCodecs {
+
+  return FfmpegCodecs.fromState({ codecs: {}, cpuGeneration: 0, ffmpegExec, ffmpegVersion, ffmpegVersionParts: parseFfmpegVersionParts(ffmpegVersion),
+    gpuMem: 0, hostSystem: "macOS.Apple", hwAccels: new Set(["videotoolbox"]), verbose: false });
+}
+
+const APPLE_SILICON_CODECS = appleCodecs("8.0", "ffmpeg");
 
 // A stream described with an H.264 video track at an invented frame size, as unifi-protect reads a description from a livestream's init segment.
 const H264_STREAM: LivestreamDescription = { tracks: [{ codec: "h264", height: 1080, id: 1, kind: "video", level: 40, profile: 77, width: 1920 }] };
@@ -1311,25 +1316,50 @@ describe("a two-way audio view's start - the live view, the return audio and the
 
 describe("a live view's command - the hardware decoder's flags, a refusal its buffer's check reads, and the log level", () => {
 
+  const primary = appleCodecs("7.1.1", "ffmpeg");
+
   for(const input of [ "rtsp", "buffer" ] as const) {
 
     for(const hardwareDecoding of [ true, false ]) {
 
-      test("HEVC over " + input + " with " + (hardwareDecoding ? "VideoToolbox" : "software decoding") + " selects the expected low_delay setting", async () => {
+      test("HEVC over " + input + " with " + (hardwareDecoding ? "VideoToolbox" : "software decoding") + " selects the expected input flags", async () => {
 
-        const rig = await arrangeLiveView({ codecSupport: APPLE_SILICON_CODECS, hardwareDecoding, input, transcode: true });
+        const rig = await arrangeLiveView({ codecSupport: primary, hardwareDecoding, input, transcode: true });
 
         rig.host.ufp = { ...rig.host.ufp, videoCodec: "h265" };
         await startLiveView(rig);
 
         const args = liveViewCall(rig).init.args ?? [];
+        const index = args.indexOf("-probesize");
 
         assert.equal(args.includes("videotoolbox"), hardwareDecoding);
-        assert.equal(args.includes("low_delay"), (input === "buffer") || !hardwareDecoding);
+        assert.deepEqual(args.slice(index - 2, index), ((input === "rtsp") && hardwareDecoding) ? [ "-threads", "2" ] : [ "-flags", "low_delay" ]);
 
         await endLiveView(rig);
       });
     }
+  }
+
+  for(const available of [ true, false ]) {
+
+    test("direct HEVC with a configured alternate that is " + (available ? "available" : "gone"), async () => {
+
+      const rig = await arrangeLiveView({ codecSupport: primary, hardwareDecoding: true, input: "rtsp", transcode: true });
+      // The process double never spawns. Use an existing executable to exercise the availability check on any CI host.
+      const alternate = appleCodecs("7.0.2-homebridge-darwin-arm64", available ? process.execPath : process.execPath + ".missing");
+
+      rig.host.ufp = { ...rig.host.ufp, videoCodec: "h265" };
+      rig.delegate.platform.hevcLiveCodecs = alternate;
+      await startLiveView(rig);
+
+      const call = liveViewCall(rig);
+
+      assert.equal(call.options.config.codecSupport, available ? alternate : primary);
+      assert.equal(call.init.args?.includes("low_delay"), available);
+      assert.equal(rig.delegate.ffmpegOptions.config.codecSupport, primary);
+
+      await endLiveView(rig);
+    });
   }
 
   for(const input of [ "rtsp", "buffer" ] as const) {

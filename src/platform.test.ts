@@ -304,6 +304,48 @@ describe("the platform's launch of its controllers", () => {
     t.mock.method(FfmpegCodecs, "probe", async (): Promise<FfmpegCodecs> => FfmpegCodecs.fromState(state));
   }
 
+  for(const version of [ "7.0.2-homebridge-darwin-arm64", "7.1.1", "unavailable" ]) {
+
+    test("the optional HEVC processor probe reports " + version + " and the main processor stays available", async (t) => {
+
+      const path = process.execPath;
+      const { api, platform } = buildPlatform(["Enable.Video.FFmpeg.HEVCPath=" + path], [FIRST]);
+      const [controller] = configuredControllers(platform);
+      const calls: string[] = [];
+      let started = false;
+
+      t.after(() => void api.emit(APIEvent.SHUTDOWN));
+      assert.ok(controller);
+
+      controller.login = async (): Promise<void> => {
+
+        started = true;
+      };
+
+      t.mock.method(FfmpegCodecs, "probe", async ({ ffmpegExec }: { ffmpegExec: string }): Promise<FfmpegCodecs> => {
+
+        calls.push(ffmpegExec);
+
+        const ffmpegVersion = (ffmpegExec === path) ? version : "7.1.1";
+
+        if(ffmpegVersion === "unavailable") {
+
+          throw new Error("probe failed");
+        }
+
+        return FfmpegCodecs.fromState({ codecs: { aac: { decoders: new Set<string>(), encoders: new Set(["aac_at"]) },
+          h264: { decoders: new Set<string>(), encoders: new Set(["h264_videotoolbox"]) } }, cpuGeneration: 0, ffmpegExec, ffmpegVersion,
+        ffmpegVersionParts: parseFfmpegVersionParts(ffmpegVersion), gpuMem: 0, hostSystem: "macOS.Apple", hwAccels: new Set(["videotoolbox"]), verbose: false });
+      });
+
+      api.emit(APIEvent.DID_FINISH_LAUNCHING);
+      await settleUntil(() => started, { description: "the controller login after probing" });
+      assert.deepEqual(calls, [ platform.config.videoProcessor, path ]);
+      assert.equal(platform.codecSupport.ffmpegVersion, "7.1.1");
+      assert.equal(platform.hevcLiveCodecs?.ffmpegExec, version.startsWith("7.0.2-") ? path : undefined);
+    });
+  }
+
   /* Stand up a controller whose real login rejects past connect. unifi-protect's connect answers with a client double holding a liveview whose name cannot be read
    * as text, so the login builds the controller's MQTT client and then rejects in the liveviews' reconcile: the real rejection the catch exists for. The controller is
    * up past the stability window, so its sweep is armed when the login rejects. The mocks are the row's own, and the row's end is Homebridge's shutdown.

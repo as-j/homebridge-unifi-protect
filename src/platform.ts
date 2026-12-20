@@ -17,6 +17,7 @@ import type { ProtectOptions } from "./options.ts";
 import type { StreamingDelegateFactory } from "./media/stream-delegate.ts";
 import { carriesTierStack } from "./media/stream-tier-policy.ts";
 import ffmpegPath from "ffmpeg-for-homebridge";
+import { isAbsolute } from "node:path";
 import { streamingDelegateFactory } from "./media/stream.ts";
 import { translateRetiredOptions } from "./options-retired.ts";
 
@@ -48,6 +49,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
   private readonly controllers: ProtectNvr[];
   public readonly execProcessFactory: ExecProcessFactory;
   public readonly featureOptions: FeatureOptions;
+  public hevcLiveCodecs?: FfmpegCodecs;
   public readonly livestreamProcessFactory: LivestreamProcessFactory;
   public readonly log: Logging;
   public readonly mqttFactory: typeof createMqttClient;
@@ -319,6 +321,23 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
     }
 
     this._codecSupport = codecs;
+
+    // Only probe an explicitly configured second executable. A failed optional probe must leave the primary processor available.
+    const hevcPath = this.featureOptions.value("Video.FFmpeg.HEVCPath");
+
+    if(hevcPath && codecs.hostSystem.startsWith("macOS.") && (codecs.ffmpegVersion === "7.1.1") && codecs.hasHwAccel("videotoolbox")) {
+
+      const alternate = isAbsolute(hevcPath) ? await FfmpegCodecs.probe({ clock: this.clock, ffmpegExec: hevcPath, log: this.log }).catch(() => null) : null;
+
+      if(alternate && /^7\.0\.2(?:-|$)/u.test(alternate.ffmpegVersion) && alternate.hasHwAccel("videotoolbox") &&
+        alternate.hasEncoder("h264", "h264_videotoolbox") && alternate.hasEncoder("aac", "aac_at")) {
+
+        this.hevcLiveCodecs = alternate;
+      } else {
+
+        this.log.warn("Unable to use the configured HEVC live view processor. Using two decoder threads with the primary FFmpeg.");
+      }
+    }
 
     // Iterate through all our controllers and startup.
     for(const controller of this.controllers) {
